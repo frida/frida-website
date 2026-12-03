@@ -1,0 +1,96 @@
+---
+layout: news_item
+title: 'Frida 17.30.2 Released'
+date: 2026-12-03 15:19:59 +0100
+author: oleavr
+version: 17.30.2
+categories: [release]
+---
+
+A bug-fix release. Frida works under Wine again, [@mrmacete][] made
+*idund* cope with an iOS device restarting under it, [@kkuehl][] taught
+the Linux backend not to attach to a process the cgroup freezer has
+frozen, and [@jacobvduncan][] fixed *recv()* for a handful of unfortunate
+message types.
+
+## Wine
+
+[@Pennywsie359][] reported that attaching aborted under Wine since
+17.25.0. Our mapper needs to find two internal TLS routines in ntdll, and
+Wine's ntdll isn't Microsoft's. The mapper now reports that it isn't
+supported there rather than aborting, and we fall back to loading the
+agent from a file. Thanks!
+
+## Linux
+
+Kirby found that attaching to a process frozen by the cgroup v2 freezer,
+such as an app frozen by Android's cached-apps freezer, crashed it later
+on. Such a process still enters ptrace-stop, but continuing it doesn't run
+it, so our first remote call timed out. Restoring the registers then
+failed, as that isn't possible on a running thread, so the target kept the
+call's registers and crashed once thawed. We now fail early when the
+process is frozen, and stop the thread again before restoring its
+registers after a failed remote call. Thanks!
+
+## iOS
+
+Francesco went through what happens to *idund* when a device restarts its
+networking under it, as during a userspace reboot:
+
+- *idund* crashed. A message larger than the peer's frame size or
+  flow-control window is sent as several frames, which is what happens
+  while a device going down stops reading, and we considered it sent after
+  the first.
+- The client cached the first tunnel it got from *idund* for as long as
+  the device stayed attached. Once *idund* had replaced that tunnel, the
+  client's connections went through an interface that no longer exists,
+  and failed with "Network is unreachable". It now asks for the current
+  tunnel on every lookup.
+- A connection attempt made just as the device tears down its end of the
+  tunnel hung for about two minutes, as nothing ever answered. It now
+  gives up after five seconds, and opening a TCP channel then falls back
+  to usbmux.
+
+He also fixed a confusing failure with a long runtime directory. GLib
+silently truncates Unix socket paths that don't fit, so *idund* listened
+on a truncated path and reported that it was ready, while clients looked
+for the full path and failed with "idund did not start listening". The
+length is now checked up front on both sides, with an error that names
+the path and the limit.
+
+Last, he fixed a bug in libgee's *ArrayQueue*: removing an element once
+the ring had wrapped could leave a non-empty queue claiming to be empty,
+or write past the end of the array and corrupt the heap. Thanks!
+
+## GumJS
+
+[@jacobvduncan][] noticed that *recv()* failed when the message type is a
+name that every object inherits, such as *constructor* or *toString*.
+Registering the handler threw a *TypeError*, as the handlers were kept in
+a plain object, where looking up such a name finds the inherited value.
+Thanks!
+
+Enjoy!
+
+### Changelog
+
+- pe-mapper: Fail softly when the loader TLS routines are unknown, as on
+  Wine. Thanks [@Pennywsie359][]!
+- winjector: Fall back to file injection when the mapper isn't supported.
+- windows: Fix the build with MinGW. Thanks [@kkuehl][]!
+- linux: Refuse to attach to cgroup-frozen processes. Thanks [@kkuehl][]!
+- idun: Survive XPC messages split in frames. Thanks [@mrmacete][]!
+- idun: Stop reusing tunnels that *idund* replaced. Thanks [@mrmacete][]!
+- idun: Time out connections through a tunnel. Thanks [@mrmacete][]!
+- idun: Reject control paths too long for a socket. Thanks [@mrmacete][]!
+- idun: Ask GLib's own build whether it is static. Thanks [@kkuehl][]!
+- libgee: Fix *ArrayQueue.remove()* once the ring has wrapped. Thanks
+  [@mrmacete][]!
+- gumjs: Handle prototype property names in *recv()*. Thanks
+  [@jacobvduncan][]!
+
+
+[@mrmacete]: https://twitter.com/bezjaje
+[@kkuehl]: https://github.com/kkuehl
+[@jacobvduncan]: https://github.com/jacobvduncan
+[@Pennywsie359]: https://github.com/Pennywsie359
