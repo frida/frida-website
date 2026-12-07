@@ -1,0 +1,78 @@
+---
+layout: news_item
+title: 'Frida 17.31.1 Released'
+date: 2026-12-07 19:30:33 +0100
+author: oleavr
+version: 17.31.1
+categories: [release]
+---
+
+A small bug-fix release for iOS. [@bernhste][] got the iOS Simulator
+working again, [@zomaxsec][] made *spawn()* work on systems where we aren't
+allowed to attach to launchd, and [@mrmacete][] fixed lockdown services
+through the tunnel on iOS 17.1.1.
+
+## iOS Simulator
+
+Attaching to a process in the iOS Simulator has crashed it since 17.15.0,
+before any script got to run, as [@tlyndou][] reported. That was the
+release where Gum started resolving exports by reading a module's export
+trie itself rather than asking *dlsym()*. Most of what libSystem exports
+lives in the libraries it re-exports, so our resolver searches those too,
+but it only went one level deep. That is enough on macOS and on a physical
+iOS device. In the Simulator, *pthread_exit* is three levels away:
+
+{% highlight sh %}
+libSystem
+  → libsystem_sim_pthread
+    → libsystem_sim_pthread_host
+      → libsystem_pthread
+{% endhighlight %}
+
+So *pthread_exit* and *_exit* were not found, and our agent crashed while
+setting up Stalker and its exit monitor. [@bernhste][] tracked this down
+and made the resolver follow re-exports to any depth, with nearer libraries
+still winning. Thanks to both of you!
+
+## iOS
+
+On a jailbroken device, *spawn()* relies on an agent that we load into
+launchd, so the app can be held at its entrypoint. [@zomaxsec][] found
+that some systems refuse to let us attach to launchd, which made *spawn()*
+fail with a *PermissionDeniedError* before anything was launched. We now
+remember that the agent is unavailable, launch the app through FrontBoard
+instead, and ask it for the app's PID. The one difference is that the app
+has been running for a few milliseconds by the time *spawn()* returns,
+instead of being held at its entrypoint. Spawn gating still needs the
+launchd agent. Thanks!
+
+Francesco fixed a regression in Idun. Since the service lookup started
+parsing each service's features, it required every service to have a
+*Properties* dictionary. iOS 17.1.1 leaves it out for some services, so
+every lockdown service opened through the tunnel failed with "Key
+'Properties' not found in dictionary". A service without properties is now
+treated as one without features. Thanks!
+
+## Swift
+
+The *Service* class in the Swift bindings was missing its *message*
+signal, as our generator dropped it for carrying a GLib Variant. It is now
+available through an *events* stream, like on *Script*, and *Service* is
+*Sendable* like its siblings.
+
+Enjoy!
+
+### Changelog
+
+- darwin: Follow re-exports more than one level deep, fixing a crash in
+  the iOS Simulator. Thanks [@bernhste][] and [@tlyndou][]!
+- darwin: Spawn without the launchd agent if it is unavailable. Thanks
+  [@zomaxsec][]!
+- idun: Allow services without properties. Thanks [@mrmacete][]!
+- swift: Surface the *Service* message signal.
+
+
+[@bernhste]: https://github.com/bernhste
+[@tlyndou]: https://github.com/tlyndou
+[@zomaxsec]: https://github.com/zomaxsec
+[@mrmacete]: https://twitter.com/bezjaje
