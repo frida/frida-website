@@ -1,0 +1,759 @@
+---
+layout: news_item
+title: 'Frida 17.32.0 Released'
+date: 2026-12-15 12:59:02 +0100
+author: oleavr
+version: 17.32.0
+categories: [release]
+---
+
+This one is about making Stalker fast. The code it generates is no longer
+tied to the thread it was generated for, so threads now share one copy of
+it, and it can be kept in a cache on disk and picked up by the next
+process. Following 32 threads through the same workload went from 11.7 s
+to 1.5 s, and following a Cocoa application's start-up went from 5.7 s to
+0.27 s. 32-bit ARM got a lot quicker on top of that, CModule has a new
+compiler that produces optimized code on our main platforms, and there are
+fixes all over, including from [@mrmacete][] and [@pancake][].
+
+## Compile once
+
+Stalker instruments code a block at a time, the first time a thread is
+about to run it. Until now the result belonged to that thread. Follow
+sixteen threads through the same library, and it got instrumented sixteen
+times and kept in memory sixteen times. And once the process exited, all of
+it was gone, so the next run started from nothing.
+
+Both of those are now history. The code Stalker generates no longer has a
+thread's state baked into it, which means any thread can run it, and that
+it can be written to a file and used again.
+
+## Shared between threads
+
+Threads that are followed the same way now share one copy of the
+instrumented code. A block is compiled once, by whichever thread gets to it
+first, and everybody else just runs it. "The same way" means the same
+transformer, event mask, exclusions and user data. This is the case for the
+default transformer, and for any transformer that declares a cache key, as
+described below. Without a key each thread still gets a copy of its own, as
+the transformer's output may depend on anything.
+
+To put some numbers on it, we had a number of threads each run the same
+workload once while being followed: a mix of Foundation, zlib, CommonCrypto
+and SQLite code, about 47,000 blocks' worth. On an M5 Mac:
+
+| Threads | Time, before | Time, now | Memory, before | Memory, now |
+|---------|--------------|-----------|----------------|-------------|
+| 1       | 0.89 s       | 0.30 s    | 35 MB          | 52 MB       |
+| 8       | 3.1 s        | 0.73 s    | 284 MB         | 69 MB       |
+| 16      | 6.1 s        | 0.89 s    | 558 MB         | 78 MB       |
+| 32      | 11.7 s       | 1.5 s     | 1.1 GB         | about 60 MB |
+
+Before, each thread added about 35 MB and compiled everything all over
+again, so 32 threads meant compiling 1,493,867 blocks. Now it's 47,745, and
+the thread count hardly matters: with 32 threads it takes 1.5 s, against
+0.5 s when not followed at all. A single thread is quicker as well, for
+reasons we'll get to, though it does use a bit more memory than it did.
+
+There is nothing to opt into here. This is in place on arm64 on Windows,
+macOS, Linux, iOS, Android and FreeBSD, on x86 and x86_64 on Windows, macOS
+and Linux, on x86_64 on FreeBSD, and on arm on Linux, Android and QNX. On
+Linux and Android, arm needs a CPU with the thread ID register: ARMv6K or
+newer, which includes the ARM1176 of the first Raspberry Pi.
+
+Two things behave differently when code is shared. The transformer runs
+once per block instead of once per block and thread, so only the thread
+that compiled a block sees its *compile* event. And *Stalker.invalidate()*
+never rewrites a block in place, as others may be in the middle of it: a
+new version is compiled, and the old one redirects to it.
+
+## A cache on disk
+
+Point Stalker at a directory, and it keeps what it compiles there:
+
+{% highlight js %}
+Stalker.cacheDir = '/path/to/cache';
+
+Stalker.follow(threadId, {
+  events: { call: true },
+  onCallSummary(summary) {
+    send(summary);
+  }
+});
+{% endhighlight %}
+
+The next process that does the same finds the blocks already compiled, and
+adds the ones it is first to run. So the cache grows with use, and the more
+of an application's code it has seen, the less there is left to compile.
+
+Start-up is where this matters the most, as that's a lot of code that
+mostly runs once. Here's following a Cocoa application's start-up, which is
+about 250,000 blocks, in a fresh process each time, on an M5 Mac:
+
+|                      | Time   |
+|----------------------|--------|
+| Before               | 5.7 s  |
+| Now, without a cache | 1.1 s  |
+| Now, from the cache  | 0.27 s |
+| Not followed         | 0.10 s |
+
+The cache directory ends up at 138 MB for this one. Since its code is
+mapped from the file, the process's own memory footprint drops as well,
+from about 230 MB when everything is compiled on the spot, to about 70 MB.
+
+A few details on how it works:
+
+- The cache is an image in the platform's own format: Mach-O on Apple
+  platforms, and ELF everywhere else, also on Windows. That means existing
+  tools can open it.
+- Its code is mapped straight from the file instead of being copied, so
+  loading doesn't scale with the amount of code, and processes using the
+  same image share its pages.
+- Blocks are linked to each other when the image is loaded. A cached block
+  never takes a detour through Stalker the first time it runs, so there's
+  no first-use penalty to observe.
+- An image is extended in place. Its existing code stays where it is, byte
+  for byte, and a crash or power loss leaves the previous version intact.
+- Each module is identified by its UUID or build ID, and failing that by
+  the identity of its file, so blocks compiled for a library that has
+  since been updated are simply not used.
+
+Only blocks that belong to a loaded module are cached, and only for
+threads followed after the directory was set.
+
+From C the directory is set through *gum_stalker_set_cache_dir()*, and
+*gum_stalker_check_cache_support()* tells whether the cache is available in
+the current process.
+
+The cache is currently available on arm64, on Windows, macOS, Linux, iOS,
+Android and FreeBSD; on x86_64, on Windows, macOS, Linux with glibc and
+FreeBSD; and on arm, on Linux with glibc on ARMv6K and newer, and on QNX.
+Setting a directory elsewhere throws a "not supported" error that says
+why, for example that the process is 32-bit x86, or that the layout of
+thread-local storage could not be discovered, as with musl. The API is
+there on every platform, so there is nothing to check for at build time.
+
+Our Barebone backend can share code and use the cache as well, once the
+embedder tells Gum where each thread keeps a few words for it, which
+routine ends a thread, how to read and write files, and how to tell one
+build of a module from another.
+
+## Cacheable transformers
+
+The default transformer is cached as is. A transformer of your own has to
+tell Stalker a bit about itself first, as only it knows what its code
+depends on. From C, *gum_stalker_transformer_make_cacheable()* wraps a
+transformer together with:
+
+- A cache key, which names the transformer and whatever configuration
+  affects the code it emits. Follows with equal keys share code, both
+  between threads and across runs.
+- The regions its code may point into, such as the functions it emits
+  calls to. These may be somewhere else the next time around, and Stalker
+  adjusts for that.
+- How it uses the *user_data* passed to callouts: embedded in the code, or
+  loaded at runtime so that it may differ between follows.
+- A restore function, which gets handed the blocks found in the cache, so
+  the transformer can rebuild any state of its own that goes with them, or
+  reject the ones it can't use.
+
+While transforming, *gum_stalker_iterator_set_cache_data()* attaches a few
+bytes to the block being compiled, which come back in the restore function,
+and *gum_stalker_iterator_mark_uncacheable()* keeps a block out of the
+cache.
+
+From JavaScript the same is available through a new *cache* option. For a
+transform written in C it takes the key, the regions and the restore
+function:
+
+{% highlight js %}
+Stalker.follow(threadId, {
+  transform: cm.transform,
+  cache: {
+    key: 'coverage-v1',
+    regions: [{ name: 'callouts', base: cm.on_block, size: 4 }],
+    restore: cm.restore
+  }
+});
+{% endhighlight %}
+
+## Transforms written in JavaScript
+
+These can be cached too. The transform function is not what stands in the
+way, as it is never called for a block that comes from the cache. The
+callouts are: a cached block has to say which function its callout refers
+to, and in the next process those functions are new objects. So the
+callouts that cached code may call are declared up front, by name:
+
+{% highlight js %}
+Stalker.follow(threadId, {
+  transform(iterator) {
+    let insn;
+    while ((insn = iterator.next()) !== null) {
+      if (insn.mnemonic === 'ret')
+        iterator.putCallout(onRet, { site: insn.address, hits: 0 });
+      iterator.keep();
+    }
+  },
+  cache: {
+    key: 'my-tracer:v3',
+    callouts: { onRet }
+  }
+});
+
+function onRet(context, data) {
+  if (data.hits++ === 0)
+    send(data.site);
+}
+{% endhighlight %}
+
+The names are what ties a cached block to a function in the next run, and
+they are part of what identifies the cache, so adding, removing or renaming
+a callout starts a fresh one. The body of a callout may change freely, as
+cached code only calls it. As with any transformer, the key has to change
+whenever the transform would emit different code.
+
+What a callout needs to know about its call site can't live in a closure
+created during the transform either, as there is no transform on a warm
+run. So *putCallout()* now takes a second argument, which the callout
+receives after the context. Without a cache it is passed as is. With one
+it is stored in the block: it has to consist of JSON values and
+*NativePointer*s, and a pointer has to lie in a module or a declared
+region, so that it can be rebased in the next process. Each call site gets
+one object, the same on every call, so it can also hold state of its own
+as above. Getting to it costs no lookup. The values given to the callouts
+of one instruction may take up to 4096 bytes in all.
+
+A few rules follow from this:
+
+- Passing *putCallout()* a function that wasn't declared throws, instead
+  of quietly leaving you without a cache. For a block that depends on
+  something transient, call the new *iterator.markUncacheable()* first, and
+  anything goes.
+- Only what the transform itself emits has to follow these rules. When an
+  instruction it keeps refers to memory outside every module, such as a
+  hooked function jumping to its trampoline, or a call into JIT code, the
+  block is simply not cached.
+- Memory that emitted code points to, such as a buffer from
+  *Memory.alloc()*, has to be declared through *regions*. Returning from
+  the transform with a block that points somewhere else is an error, which
+  names the address. Here too *markUncacheable()* is the way out.
+- A *restore* function written in C may be combined with a transform
+  written in JavaScript.
+
+With a warm cache the transform isn't called at all, so a transform that
+only keeps instructions starts up as fast as the default one. Callouts cost
+what they did before.
+
+Threads followed with the same transform, key and callout names share one
+copy of the code, like any other follow. Each thread's callouts still reach
+the functions passed to its own *Stalker.follow()* call.
+
+The typings in *@types/frida-gum* 19.15.0 cover all of this.
+
+## Quicker without a cache, too
+
+A call site that branches to more targets than its inline cache has room
+for used to bounce through Stalker's slow path on every miss. Following
+AppKit's start-up took 17 million such round trips, most of them returns
+from functions with many callers. Each code store now has a table of blocks
+keyed by address, which an indirect branch tries before giving up. That
+leaves 0.4 million round trips. This is in place on x86, arm and arm64.
+
+Also, on Apple platforms our module registry enumerated every loaded image
+each time dyld loaded one. AppKit's start-up loads 670 images, and that
+alone took 0.2 s of a 0.32 s run, with or without Stalker. It now adds just
+the image that dyld tells us about.
+
+## 32-bit ARM catches up
+
+On 32-bit ARM, every call, every return and every block that fell through
+into the next one used to leave generated code and go through Stalker to
+find out where to continue. On our test workload that was three out of ten
+blocks executed. Now:
+
+- A direct call branches straight to its target's block, and a block that
+  ends without a branch continues straight into the next one.
+- A return looks its destination up in generated code, as on arm64: first
+  in a small table belonging to the return instruction, then in a table of
+  blocks keyed by address. *pop {..., pc}*, *bx lr* and *mov pc, lr* are all
+  covered, in ARM and Thumb code.
+- An indirect jump or call does the same: *bx* and *blx* through a
+  register, *ldr pc*, *mov pc*, *add pc* and the Thumb table branches
+  *tbb* and *tbh*.
+
+The lookup compares addresses without touching the flags, so there is
+nothing to save and restore around it, and as before nothing is written
+below the application's stack pointer.
+
+Following LZMA compression on a Raspberry Pi 5:
+
+| | Time | Against native | Blocks leaving through Stalker |
+|---|---|---|---|
+| Before | 0.70 s | 23x | 29.8% |
+| Calls and fall-throughs linked | 0.31 s | 10x | 11.0% |
+| Returns looked up inline | 0.12 s | 3.8x | 1.6% |
+| Indirect jumps and calls too | 0.085 s | 2.8x | 0.004% |
+
+Code that branches indirectly more than a compressor does gains more from
+the last step. Time followed, and the number of times execution left
+through Stalker, before and after it:
+
+| | Before | After |
+|---|---|---|
+| LZMA | 0.184 s, 287,413 | 0.094 s, 752 |
+| SQLite | 0.391 s, 1,138,397 | 0.051 s, 6,940 |
+| Duktape | 0.841 s, 2,299,488 | 0.231 s, 246,385 |
+
+A jump into one of the kernel's user helpers is covered too. glibc's
+*__aeabi_read_tp* ends in one, so anything that touches thread-local
+storage used to leave through Stalker every time: 246,065 times in the
+Duktape run above. That run now leaves 447 times in total, and takes
+0.16 s.
+
+The number of table entries per branch is set through the new
+*ic-entries* property, which arm now has like the other backends.
+
+Threads share code on arm as well. Four threads each running the same
+workload, with a copy of the code per thread and with one shared copy:
+
+| | Code, per thread | Code, shared | Time, per thread | Time, shared |
+|---|---|---|---|---|
+| LZMA | 2.4 MB | 0.7 MB | 0.115 s | 0.107 s |
+| SQLite | 24.9 MB | 6.3 MB | 0.056 s | 0.051 s |
+| Duktape | 10.9 MB | 2.7 MB | 0.187 s | 0.158 s |
+
+Stalker and Interceptor now also work on CPUs without Thumb-2, such as
+ARM926 and ARM1176.
+
+## Leaving the application's stack alone
+
+Sharing code between threads meant going through everything that used to be
+private to one, and we fixed quite a few things on the way. The most
+important ones have to do with the stack. Followed code should find the
+stack exactly as if it were running uninstrumented, and nothing may be
+stored below the stack pointer, where a signal handler is free to scribble.
+
+- On arm64, the context handed to callouts and probes was written below the
+  stack pointer before it was moved down. A signal arriving in that window
+  could corrupt it.
+- On arm, leaving a callout left the application's saved stack pointer
+  below the stack pointer for an instruction.
+- Departing from Stalker, returning from excluded calls, *run_on_thread()*
+  and Thumb invalidation no longer use the application's stack as scratch
+  space, on any architecture.
+- The arm and Thumb relocators now handle every instruction that reads PC,
+  so that relocated code observes the same PC as the original would. This
+  covers instructions that combine PC and SP, such as loading SP from a
+  PC-relative literal, *stm* with PC in its list, *bx pc*, *tbb* and
+  *tbh*, and arithmetic and stores with PC as an operand. Stalker lends
+  them registers, so none of these rewrites touch the stack.
+
+## Running code on another thread
+
+*Process.runOnThread()*, and *gum_stalker_run_on_thread()* underneath it,
+got a thorough going-over:
+
+- The interrupted thread's state is now left exactly as it was. On x86 a
+  followed thread could be sent to a bogus address, on arm64 it lost x16
+  and x17, and on arm it lost its IT-block state and GE flags, and had
+  data written below its stack pointer.
+- A followed thread stays followed afterwards. On x86 and arm, running a
+  callback on it used to detach the follow.
+- An unfollow is no longer lost, and no longer crashes, when the thread
+  also has a callback pending or running.
+- A callback is no longer run while the thread is inside Stalker's own
+  runtime, such as in a transform, a callout or the allocator, where it
+  could deadlock on a lock that the thread itself holds. We wait for the
+  thread to leave, and the request fails if it stays there for too long.
+- Everything is prepared before the thread is suspended, so nothing gets
+  allocated, and no lock is taken, while it is.
+- On macOS, iOS and FreeBSD, a thread blocked in a system call that the
+  kernel later restarted, for example after a signal, crashed. On Linux on
+  x86, a system call that had already completed could be issued a second
+  time.
+- On arm, we now wait until the thread is outside a Thumb IT block, both
+  here and when following it.
+
+## Other Stalker fixes
+
+- On x86, an excluded call made while another one was in progress, such as
+  from a hook that calls *Stalker.unfollow()*, or through recursion, lost
+  track of where to return to.
+- On x86, an indexed load through *fs:* or *gs:* lost its segment prefix
+  when relocated. The overflow flag is now also preserved across indirect
+  branches.
+- Following a thread again right after unfollowing it could take effect
+  before the thread had left, or not at all. Such a follow is now queued
+  until the thread has departed. And following a thread that is already
+  followed lets the latest follow take over, where it used to stall or
+  crash the thread.
+- A thread that returns from excluded code after being unfollowed now
+  leaves right there.
+- A call through a stub is now judged by where the stub leads, also when
+  the stub itself sits in an excluded range.
+- On arm, *clone3()* is handled like *clone()*, and calls to kuser helpers
+  from Thumb code are followed correctly.
+- On arm, a NEON load or store that advances its base by a register, such
+  as *vst1.8 {d0-d3}, [r3], ip*, left the application with a stale base
+  register after a callout or an excluded call. The optimized *memset()*
+  on Raspberry Pi OS is one such user.
+- On arm, branching through *sub pc, rN, rM* or *ldr pc, [rN, -rM]* went
+  to the wrong address, and a few register-indexed loads into PC hit an
+  assertion.
+- On arm, every ARM instruction that writes PC is now followed, including
+  logical and shifted data-processing forms such as *orr pc, rN, rM*, and
+  *ldmda*, *ldmdb* and *ldmib* with PC in their list.
+- On arm, *ldrexd* and *strexd* could read or store the wrong value when
+  one of their registers was one that Stalker had borrowed.
+
+## Interceptor
+
+Since 17.31.0, attaching to an arm64 PLT entry instruments the function it
+jumps to. The slot of a lazily bound entry points at the PLT's header until
+the first call, though, so following it there meant patching the resolver
+that all of a module's imports share. Our own unwind broker ran into this:
+it replaces *__gxx_personality_v0* during start-up, which is such an entry
+in a non-PIE executable, so any import first called after that ended up in
+our replacement. An unbound entry now gets hooked itself.
+
+On 32-bit ARM, the condition flags could also get clobbered on the way
+into a hooked function, when the hook had to go through a deflector.
+
+## CModule
+
+CModule is where the hot paths of an agent tend to end up, so the quality
+of the code that its compiler produces matters. TinyCC compiles quickly and
+is tiny, but the code it produces is unoptimized, much like what
+*clang -O0* gives you. So we have moved to [CFabric][] on the
+architectures it supports, which means x86_64 and arm64, on Windows, macOS,
+Linux, iOS and Android. It produces optimized code, while still compiling
+in no time and keeping a small footprint.
+
+The project has [measured][] it across 20 benchmarks on Apple Silicon,
+where the code it generates runs 3.18 times faster than TinyCC's, at 99.5%
+of the speed of *clang -O3*. A compile takes 5.5 ms there, against 9.2 ms
+for TinyCC and 64 ms for *clang -O3*. On x86_64 Linux its code runs 2.28
+times faster than TinyCC's, at 94% of the speed of *clang -O3*.
+
+There is nothing to change in your scripts. The other targets keep TinyCC,
+which got a round of fixes of its own:
+
+- On Windows, a function with a stack frame of 4 KiB or more failed to
+  link, bit-fields were laid out differently from how MSVC and MinGW lay
+  them out, and the unwind table of a module was never removed on unload.
+- On x86, code needing one of TinyCC's helpers for 64-bit division, shifts
+  or conversions to and from floating point failed to link, or got a
+  truncated result.
+- On QNX on ARM, plain *char* is now signed, as with QNX's own compiler.
+
+With an external toolchain, MSVC now reads the module's source as UTF-8,
+and a module that uses both *memcpy()* and *memmove()* no longer fails to
+link. Neither does *long double* arithmetic on Linux on arm64.
+
+## GumJS
+
+On V8, deep recursion on a thread with a small stack, such as our own JS
+thread on macOS, crashed instead of throwing *RangeError*. V8 assumes a
+stack of about 1 MB, and those threads have 512 KB. We now tell V8 about the
+thread's actual stack the first time the thread enters a script.
+
+Also on V8, a transform, callout, call probe or *Process.runOnThread()*
+callback that threw an exception or happened to trigger a garbage
+collection could abort the process. Such code runs on Stalker's stack and
+not the thread's own, which V8 did not expect. Our V8 now has a way to be
+told about this, and we use it, so the collector also knows which part of
+the thread's own stack is still in use.
+
+A script could also deadlock when it suspended a thread that had just
+asked our JS thread to do something on its behalf, such as by following
+it.
+
+## Windows
+
+- *Process.enumerateThreads()* reported every thread as running. It now
+  reports the actual state, and no longer suspends each thread to learn
+  it.
+- In a 32-bit process on 64-bit Windows, a change made to a thread while
+  it was on its way into or out of the kernel was silently lost. This made
+  *Process.runOnThread()* against a thread spinning in a system call do
+  nothing about a third of the time on Windows 10. Such changes are now
+  retried, and this also covers 32-bit x86 processes on ARM64.
+- A thread that woke up from a wait just as it was being unfollowed could
+  crash the process.
+- Following another thread, and running code on one, now work reliably
+  in 32-bit processes on 64-bit Vista, 7 and 8.1, and so does unfollowing
+  a thread blocked in a wait on 64-bit Vista and 7.
+- In 64-bit MinGW builds, *gum_stalker_follow_me()* crashed.
+
+## macOS
+
+Besides the module registry fix above, symbol lookups got a lot cheaper:
+
+- Every module load made us throw away our symbolicator, so the next
+  *DebugSymbol* lookup had CoreSymbolication parse every image in the
+  process again. We now add the new module to the one we have.
+- Looking up a function by a plain C name made CoreSymbolication demangle
+  every symbol in the process, Swift ones included. That took 0.4 s in our
+  test runner. Such names are now looked up without demangling.
+- *Process.findFunctionRange()* decoded the module's whole table of
+  function starts on every call. It is now decoded once per module.
+
+## Linux
+
+[@pancake][] fixed Gum crashing under a seccomp profile that denies
+*process_vm_readv()* and *process_vm_writev()* even for the current
+process. We failed to read the modules' ELF headers, and creating a script
+crashed. Gum now falls back to its permission-checked copy there. Thanks!
+
+A few more:
+
+- Under qemu-user, enumerating modules could crash or loop forever looking
+  for the vDSO. It is now found through the auxiliary vector.
+- On arm with a glibc older than 2.18, Stalker could not tell when a
+  thread was about to exit, and *gum_linux_query_pthread_spec()* failed
+  with "Unsupported Linux system". Both now work back to glibc 2.5.
+- When building with GCC, *CPPFLAGS*, *CFLAGS*, *CXXFLAGS* and *LDFLAGS*
+  from the environment were silently dropped when the compiler was found
+  through the machine's triplet.
+
+## Idun
+
+Francesco fixed two more problems in our Apple device stack:
+
+- iOS 17 takes a snapshot of a device's services when a tunnel opens, and
+  keeps serving that snapshot for as long as the tunnel lives. Services
+  published later, such as those that mounting a Developer Disk Image
+  brings in, never showed up, and opening one kept failing with "Service
+  not found" until *idund* was restarted. We now open a new tunnel when a
+  service is missing.
+- Connections made through a tunnel's network interface hung once the
+  interface was gone, as the kernel neither resets them nor reports an
+  error. This hit every client still using a tunnel that *idund* replaced
+  or lost to a device reboot. Before taking the interface down, *idund*
+  now aborts the connections bound to it where the kernel lets it, so
+  their owners fail right away.
+
+Thanks!
+
+## Android
+
+The stack range that we computed for a thread reached one guard page too
+far down, as Bionic already includes the guard in what it reports. With V8,
+JavaScript that overflowed the stack on our JS thread could crash because
+of it. Our Android binaries now also carry a build ID.
+
+## FreeBSD and QNX
+
+Bringing Stalker's shared code and cache to FreeBSD and QNX shook out a
+few bugs in what they build on, and these affect more than Stalker:
+
+- On FreeBSD, modifying a thread, which is what following or unfollowing
+  another thread comes down to, could deadlock when the target held one of
+  the dynamic linker's or the allocator's locks, as our helper process was
+  created with *fork()*, which waits for those. The helper is now created
+  and run entirely through system calls.
+- On FreeBSD, a thread that was blocked in a system call while being
+  modified could have the call's result replaced by its number. Unfollowing
+  a thread waiting in *kevent()* made it return 560.
+- On FreeBSD, a signal arriving while the helper attached could get the
+  whole process killed.
+- On FreeBSD, enumerating modules crashed when one had been loaded with
+  *fdlopen()*, as such a module has no path.
+- On FreeBSD on arm64, pointer authentication was not detected, so Stalker
+  returned from excluded calls with an unsigned link register.
+- On QNX, a thread suspended in Thumb code and redirected to ARM code, or
+  the other way around, kept running in its old instruction set.
+- On QNX, a kernel call that fails returns four bytes past where a
+  successful one does, and libc relies on that. Code relocated by Stalker
+  had our own instructions there, so a failing call resumed in the middle
+  of them.
+- On QNX, a module loaded through a symlink, such as anything in */tmp*,
+  was not found afterwards, and shared objects linked at a nonzero address
+  were reported at the wrong base.
+
+## Temporary files
+
+[@IdealBoy709][] reported that Frida crashed as soon as the local device
+was used, if the directory that we extract our helpers into could not be
+created. It no longer does. Thanks!
+
+Enjoy!
+
+### Changelog
+
+- stalker: Make generated code thread-agnostic on x86, arm and arm64.
+- stalker: Share code between threads on x86, arm and arm64.
+- stalker: Add an on-disk code cache, through
+  *gum_stalker_set_cache_dir()*, *gum_stalker_get_cache_dir()* and
+  *gum_stalker_check_cache_support()*. Available on x86_64, arm and arm64,
+  and present everywhere.
+- stalker: Add *gum_stalker_transformer_make_cacheable()*, along with
+  *get_cache_key()*, *get_cache_regions()*, *get_user_data_use()* and
+  *restore_blocks()* vfuncs.
+- stalker: Add *set_cache_data()* and *mark_uncacheable()* to the
+  iterator.
+- stalker: Share code and support the code cache on FreeBSD, on x86_64
+  and arm64, and on QNX on arm.
+- stalker: Look up branch targets by address on x86, arm and arm64.
+- stalker: Link direct calls and fall-throughs on arm, and look up
+  returns, indirect jumps and indirect calls inline.
+- stalker: Return from kuser helpers inline on arm.
+- stalker: Add the *ic-entries* property on arm.
+- stalker: Support arm CPUs without Thumb-2.
+- stalker: Unfollow by summoning blocks instead of invalidating them.
+- stalker: Queue a follow behind the thread's departure.
+- stalker: Let the latest follow take over a thread that is already
+  followed.
+- stalker: Yield while a thread in shared code is departing.
+- stalker: Let *vfork()* children leave unfollowed on x86 and arm.
+- stalker: Free contexts only once their thread has departed.
+- stalker: Depart on return from excluded code.
+- stalker: Judge excluded stubs by their destination.
+- stalker: Never write below the stack pointer.
+- stalker: Move recompiles out of old slabs on arm64.
+- stalker: Fix nested excluded calls on x86.
+- stalker: Keep segment prefix on indexed loads on x86.
+- stalker: Preserve OF across indirect branches on x86.
+- stalker: Handle *clone3()* like *clone()* on arm.
+- stalker: Track NEON register post-index writeback on arm.
+- stalker: Track the registers of *ldrexd* and *strexd* on arm.
+- stalker: Fix register-indexed branch targets on arm.
+- stalker: Follow every ARM write to PC.
+- stalker: Fix Thumb calls to kuser helpers.
+- stalker: Continue at the error address after a failing QNX kernel call.
+- stalker: Fix generated code and the cache on big-endian arm and arm64.
+- stalker: Leave the interrupted thread's state as it was in
+  *run_on_thread()*.
+- stalker: Keep following a thread after running a callback on it, on x86
+  and arm.
+- stalker: Fix *unfollow()* being lost, or crashing, with a run-on-thread
+  request pending or running.
+- stalker: Prepare *run_on_thread()* before suspending the target.
+- stalker: Wait for a thread to leave Stalker's runtime before running a
+  callback on it.
+- stalker: Restart system calls after *run_on_thread()* on macOS, iOS and
+  FreeBSD, and stop re-issuing completed ones on Linux on x86.
+- stalker: Wait out Thumb IT blocks when following and in
+  *run_on_thread()*.
+- stalker: Fix a crash on Windows when a thread woke up from a wait while
+  being unfollowed.
+- stalker: Detect WoW64 system calls on Windows Vista to 8.1, and use a
+  breakpoint to run on such a thread.
+- stalker: Re-arm debug registers on 64-bit Windows Vista and 7.
+- stalker: Fix *follow_me()*, *activate()* and *deactivate()* in 64-bit
+  MinGW builds.
+- interceptor: Hook unbound arm64 PLT entries.
+- interceptor: Hook Thumb functions on CPUs without Thumb-2.
+- interceptor: Branch back from Thumb without using the stack.
+- code-allocator: Keep flags in deflector thunks.
+- cmodule: Add CFabric backend, used on x86_64 and arm64 on Windows, macOS,
+  Linux, iOS and Android.
+- cmodule: Keep TinyCC data writable.
+- cmodule: Register TinyCC function tables ourselves, and remove them on
+  unload.
+- cmodule: Provide *__chkstk* to TinyCC on Windows.
+- cmodule: Lay out TinyCC bit-fields as on Windows.
+- cmodule: Resolve TinyCC's x86 conversion helpers.
+- cmodule: Make TinyCC *char* signed on QNX ARM.
+- cmodule: Compile MSVC module sources as UTF-8.
+- cmodule: Search the CRT first in MSVC modules.
+- cmodule: Link libgcc into external Linux modules.
+- x86-relocator: Let callers lend scratch registers, allow a spill slot at
+  offset zero of a segment and at an absolute address, and keep prefixes
+  on rebuilt loads.
+- arm-relocator: Let callers lend scratch registers.
+- arm-relocator: Fix instructions with PC or SP operands, honor the
+  condition of *B* and *BL*, and relocate PC-relative *vldr*, *ldrh* and
+  *str*.
+- arm-relocator: Relocate RRX operands, *ldr* with a subtracted index,
+  *stm* with PC in its list, *bx pc*, and any remaining instruction that
+  reads PC.
+- thumb-relocator: Let callers lend scratch registers.
+- thumb-relocator: Fix *ldr* into PC and SP, *add* of PC into SP, PC-based
+  *addw* and *subw*, and flags across IT blocks.
+- thumb-relocator: Relocate narrow-width literal loads, *mov* from PC,
+  *add* into PC, *bx pc*, *tbb*, *tbh* and *ldc* literals.
+- arm64-relocator: Bound the liveness scan.
+- x86-writer: Fix encodings involving R12, R13 and segment registers.
+- x86-writer: Add *put_bswap_reg()*, *put_mov_reg_u32_ptr()* and
+  *put_mov_u32_ptr_reg()*.
+- x86-writer: Store operands a byte at a time, so that generating x86 code
+  works on hosts that fault on unaligned access or are big-endian.
+- arm-writer: Add *commit_literals()*, *put_vldr_reg_reg_offset()*,
+  *put_ldrh_reg_reg_offset()*, *put_mrc()* and *put_rev_reg_reg()*, and
+  support RRX shifts.
+- arm-writer: Include the GE flags in *mov cpsr*.
+- thumb-writer: Add *commit_literals()*, *put_arm_instruction()*,
+  *put_arm_veneer_entry()*, *put_mrc()*, *put_rev_reg_reg()*,
+  *put_addw_reg_reg_imm()* and *put_subw_reg_reg_imm()*.
+- thumb-writer: Avoid wide forms without Thumb-2, and branch far without
+  the stack.
+- thumb-writer: Include the GE flags in *mov cpsr*.
+- arm64-writer: Add *EOR* with immediate and *LDUR*.
+- arm-reader: Resolve linker veneers.
+- thumb-reader: Resolve linker veneers.
+- arm64-reader: Decode stubs without Capstone, and read instructions as
+  little-endian on big-endian arm64 too.
+- cpu-features: Add *GUM_CPU_THUMB2*.
+- cpu-features: Detect PAC on FreeBSD arm64, and ARMv7 on QNX.
+- memory: Add *gum_memory_can_alias_writable()*.
+- spinlock: Make *try_acquire()* never wait.
+- process: Report thread state on Windows.
+- windows: Retry modifying a thread caught inside WoW64, or at the WoW64
+  transition.
+- windows: Let *gum_process_modify_thread()* work in 32-bit processes on
+  64-bit Vista.
+- windows: Let a thread settle before modifying it on Vista and 7.
+- module-registry: Add one image per dyld notification.
+- module-registry: Find the vDSO through the auxiliary vector.
+- darwin: Add loaded modules to the symbolicator.
+- darwin: Decode function starts once per module.
+- darwin-symbolicator: Find C names without demangling.
+- linux: Handle *EPERM* in self memory access. Thanks [@pancake][]!
+- linux: Find the thread exit hook on glibc older than 2.18.
+- linux: Keep the guard out of Android stack ranges.
+- linux: Fail thread modification when the helper cannot be created, or
+  when any of its ptrace requests fails.
+- freebsd: Modify threads through raw system calls.
+- freebsd: Keep system call results in modified threads.
+- freebsd: Retry system calls interrupted by signals.
+- freebsd: Handle modules loaded without a path.
+- qnx: Bridge instruction set changes when modifying a thread.
+- qnx: Look up loaded modules by their real path, and base shared objects
+  at their link map address.
+- barebone: Add *gum_barebone_query_file_ops()* and
+  *gum_barebone_query_module_identity()*, for Stalker's code cache.
+- barebone: Add *gum_barebone_query_thread_words()* and
+  *gum_barebone_query_thread_exit_routine()*, which let Stalker share
+  code between threads and use its code cache.
+- gumjs: Add *Stalker.cacheDir*, and a *cache* option to
+  *Stalker.follow()*, for transforms written in C or JavaScript.
+- gumjs: Add *markUncacheable()* to *StalkerIterator*.
+- gumjs: Let *putCallout()* pass data to callouts written in JavaScript.
+- gumjs: Expose the cache types and iterator methods to CModule.
+- gumjs: Bound V8 stack use by the thread's stack.
+- gumjs: Tell V8 when JavaScript runs on Stalker's stack.
+- gumjs: Fix V8 stack limit after Stalker callbacks.
+- gumjs: Start sync tasks once the requester waits.
+- compiler: Bump *@types/frida-gum* to 19.15.0.
+- barebone: Bump *@types/frida-gum* to 19.15.0.
+- system: Handle a missing directory when claiming the temporary
+  directory. Thanks [@IdealBoy709][]!
+- idun: Reopen the tunnel for services that iOS 17 hides. Thanks
+  [@mrmacete][]!
+- idun: Abort connections when stopping the TUN network stack. Thanks
+  [@mrmacete][]!
+- v8: Add *Isolate::SecondaryStackScope*.
+- tinycc: Page-separate executable, read-only and writable memory, let
+  embedders register Win64 unwind data, and give enums *int* on PE when
+  built by MSVC.
+- releng: Honor flags from the environment for GCC.
+- releng: Emit a build ID on Android.
+
+
+[CFabric]: https://github.com/lasarux/cfabric
+[measured]: https://github.com/lasarux/cfabric/blob/main/docs/performance.md
+[@mrmacete]: https://twitter.com/bezjaje
+[@pancake]: https://twitter.com/trufae
+[@IdealBoy709]: https://github.com/IdealBoy709
