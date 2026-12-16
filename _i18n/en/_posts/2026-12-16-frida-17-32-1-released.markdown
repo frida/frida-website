@@ -1,0 +1,66 @@
+---
+layout: news_item
+title: 'Frida 17.32.1 Released'
+date: 2026-12-16 13:45:04 +0100
+author: oleavr
+version: 17.32.1
+categories: [release]
+---
+
+A quick follow-up to 17.32.0, where *Java.use()* broke on the platforms
+that had CModule move to [CFabric][]. If you are on 17.32.0 and use the
+Java bridge, this is the release to grab.
+
+## Java bridge
+
+Our Java bridge uses a CModule to build its model of each class, and it
+compiles that the first time you call *Java.use()*. On 17.32.0 that failed
+on x86_64 and arm64. [@Tom168741][] reported it on Android, and
+[@mrmacete][] ran into it too and brought it to our attention:
+
+{% highlight sh %}
+compilation failed: module.c:431: cannot take address of non-memory expression
+{% endhighlight %}
+
+The line in question calls *g_array_append_val()*, a GLib macro that
+expands to *&(v)*, which takes the address of an operand in parentheses.
+CFabric only looked for the form without parentheses when working out which
+locals need to live in memory. So it kept our local in a register, and
+then refused to take its address.
+
+This had already been fixed upstream, as SQLite's amalgamation trips over
+the same thing, so we pulled in the latest CFabric. Any CModule of your own
+that uses *g_array_append_val()*, or takes the address of a local that way,
+was hit by this too. Thanks to both of you!
+
+## More from CFabric
+
+The update brings a few other fixes that matter to CModule. A ternary such
+as *d ? a / d : 7* used to compute both sides before picking one, so on
+x86_64 it crashed with a division by zero whenever *d* was zero. The
+division now only runs when its side is chosen. Comparisons involving NaN
+come out right on x86_64, a ternary that picks between two structs keeps
+its type, and array declarators in parentheses, like
+*const char * (names[])*, are accepted.
+
+Enjoy!
+
+### Changelog
+
+- cfabric: Accept the address of a parenthesized operand, *&(x)*, fixing
+  *Java.use()* on x86_64 and arm64. Thanks for reporting, [@Tom168741][] and
+  [@mrmacete][]!
+- cfabric: Accept parenthesized array declarators.
+- cfabric: Don't evaluate a division in a ternary whose condition rules it
+  out.
+- cfabric: Handle unordered floating-point comparisons on x86_64, and keep
+  their meaning when a branch is inverted.
+- cfabric: Preserve aggregate types in branching ternaries.
+- cfabric: Keep a local in memory when a pointer into its object escapes.
+- cfabric: Support atomic add on x86_64.
+- cfabric: Turn a multiplication by a loop counter into an addition.
+- cmodule: Cover address-of on parenthesized operands in the test-suite.
+
+[CFabric]: https://github.com/lasarux/cfabric
+[@Tom168741]: https://github.com/Tom168741
+[@mrmacete]: https://twitter.com/bezjaje
