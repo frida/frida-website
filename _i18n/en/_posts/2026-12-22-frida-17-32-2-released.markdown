@@ -1,0 +1,148 @@
+---
+layout: news_item
+title: 'Frida 17.32.2 Released'
+date: 2026-12-22 12:55:10 +0100
+author: oleavr
+version: 17.32.2
+categories: [release]
+---
+
+A bug-fix release with some great contributions. [@kkuehl][] tracked down a
+hang at process exit on Windows, [@KazWolfe][] fixed two crashes and got
+*unix:* addresses working, and [@hsorbo][] taught our Node.js bindings to
+tell you which kind of error you just caught.
+
+## Windows
+
+A process with Frida in it could hang forever at exit, with one thread
+spinning inside *ExitProcess()*. [@kkuehl][] first saw this in 4 of 300
+runs of programs that attach Frida to themselves, and then got it down to
+a reproducer using Gum alone, where 273 of 480 runs got stuck.
+
+What happens is that *ExitProcess()* terminates every other thread wherever
+it happens to be, and then tells the DLLs to detach, on the one thread
+left. If one of those threads was terminated inside our allocator, the
+allocator's lock stays held for good. Anything on the remaining thread that
+then allocates will wait for that lock forever. There turned out to be
+three ways of getting there:
+
+- A DLL being detached uses the loader, which we hook to keep track of
+  modules. Entering a hook allocates the calling thread's Interceptor
+  state.
+- A DLL being detached loads another DLL, and the loader notifies us so we
+  can register the new module.
+- GLib runs its per-thread cleanup on the exiting thread, which schedules
+  work for later.
+
+All three now check whether the process is terminating, and leave things
+alone if it is. For Interceptor this applies to every hook and not just our
+own: once Windows has started shutting the process down, a hooked function
+goes straight to the original, so listeners are no longer called and
+replacements no longer run. Nothing changes before that point. With the
+fixes in, the reproducer exited cleanly in all of 4800 runs. Thanks!
+
+## Portals
+
+An agent or Gadget that had joined a portal would crash its process if the
+portal went away while sessions were still open. Each session announces
+that it closed a moment later, and by then the connection it wanted to
+unregister itself from was gone. [@KazWolfe][] made the teardown unregister
+all of them up front.
+
+They also fixed connecting to a *unix:* address. Our WebSocket handshake
+tried to parse the address as a hostname, and gave up. This covers the
+socket backend as well as the portal clients in the agent and in Gadget.
+Thanks!
+
+## Node.js
+
+Errors thrown by our Node.js bindings now carry a *code*, so there is no
+need to match on the message text anymore. This was implemented by
+[@hsorbo][]:
+
+{% highlight js %}
+try {
+  session = await device.attach(pid);
+} catch (e) {
+  if (e.code === 'process-not-found')
+    console.log('Too late, it is gone');
+  else
+    throw e;
+}
+{% endhighlight %}
+
+The codes are generated from Frida's own error types, and are available to
+TypeScript as the *ErrorCode* union, next to a new *FridaError* type.
+Cancelled operations report *cancelled*, and the errors that the bindings
+throw themselves have codes too. It also works in the other direction: if
+you throw an error with one of these codes from a callback, such as the one
+that authenticates portal clients, the code makes it across. Thanks!
+
+## CModule
+
+We pulled in another week of [CFabric][] development. For CModule this
+means that variable-length arrays are now supported for locals, and so are
+*__builtin_bswap16()* and friends, and *__builtin_add_overflow()* and its
+siblings. On arm64, a function that used *__builtin_alloca()* could
+overwrite its saved registers, which crashed it or its caller. That is
+fixed, along with comparisons involving NaN in a few more cases, and a
+pointer that got truncated in a ternary whose first branch was a null
+constant.
+
+Upstream's library of runtime helpers for its other languages had also
+found its way into the copy that we embed. That was about 600 KB of code
+that CModule has no use for, and it is now left out.
+
+## QNX
+
+If the target process died in the middle of an injection, several failure
+paths in our injector returned without reporting an error, and the caller
+then crashed using a result that was never there. [@KazWolfe][] made each
+of them report what went wrong. Thanks!
+
+## Big-endian ARM
+
+On 32-bit big-endian ARM, Interceptor follows veneers and PLT entries to
+find the function behind them, and read the address they load in the wrong
+byte order. Hooking a function that another copy of Gum had already hooked
+went through the same code, and crashed. [@kkuehl][] fixed this, along with
+a few tests that kept that CI job red. Thanks!
+
+Enjoy!
+
+### Changelog
+
+- interceptor: Fix hang at process exit on Windows, by going straight to
+  the original function once the process is terminating. Thanks
+  [@kkuehl][]!
+- windows: Ignore DLL notifications at process exit. Thanks [@kkuehl][]!
+- glib: Skip the FLS cleanup at process exit on Windows. Thanks
+  [@kkuehl][]!
+- stalker: Decide whether to use AVX2 on Windows 7 WoW64 once at
+  initialization, so the cache records what the generated code needs.
+- arm-reader: Read literals in native byte order. Thanks [@kkuehl][]!
+- portal-client: Fix crash when the portal goes away. Thanks
+  [@KazWolfe][]!
+- socket: Support UNIX socket addresses in the WebSocket handshake. Thanks
+  [@KazWolfe][]!
+- qnx: Report every injection failure. Thanks [@KazWolfe][]!
+- node: Expose Frida error codes on JS errors. Thanks [@hsorbo][]!
+- cfabric: Support block-scope variable-length arrays.
+- cfabric: Add *__builtin_bswap16/32/64()* and
+  *__builtin_{add,sub,mul}_overflow()*.
+- cfabric: Accept *_Generic* and postfix member access in constant
+  expressions, and grouped compound literals in static initializers.
+- cfabric: Keep frame accesses relative to the frame pointer on arm64 when
+  the stack is dynamic.
+- cfabric: Preserve NaN semantics when fusing or if-converting
+  floating-point branches.
+- cfabric: Fix pointer truncation in a ternary whose true arm is a null
+  constant.
+- cfabric: Keep x86_64 stack locals aligned after odd-sized allocations.
+- cfabric: Leave the capability catalog out of the embeddable library.
+- cfabric: Build the embeddable library with MSVC again.
+
+[CFabric]: https://github.com/lasarux/cfabric
+[@kkuehl]: https://github.com/kkuehl
+[@KazWolfe]: https://github.com/KazWolfe
+[@hsorbo]: https://twitter.com/hsorbo
