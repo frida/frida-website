@@ -1,0 +1,130 @@
+---
+layout: news_item
+title: 'Frida 17.32.3 Released'
+date: 2026-12-23 13:36:37 +0100
+author: oleavr
+version: 17.32.3
+categories: [release]
+---
+
+One more round of fixes before the holidays. The biggest one is on x86_64,
+where code moved by Stalker or Interceptor could compute the wrong result,
+as [@doublelt][] discovered. Beyond that, [@andrewstucki][] got Interceptor
+working under gVisor, [@tntljc][] fixed module tracking on Linux and QNX,
+and [@andrielc][] taught us to recognize Rosetta processes.
+
+## x86
+
+Code on x86_64 often refers to data relative to where the instruction
+itself is located. When we move such an instruction too far away for that
+to still reach, we lend it a register to hold the address instead, and
+restore the register afterwards. The register must of course be one that
+the instruction doesn't use.
+
+[@doublelt][] found a case where it did. A 32-bit *DIV* divides *EDX:EAX*
+without naming them, and we went looking for *RAX* and *RDX*. So we would
+pick *RAX*, replace the dividend with an address, and then throw away the
+result when restoring it. They hit this with Stalker on a program using
+Intel's OpenMP runtime, where such a *DIV* picks a dispatch buffer. Each
+thread ended up waiting on a different buffer, and the program deadlocked.
+Whether it happened depended on where our code ended up in memory.
+
+The same was true for the other one-operand forms of *DIV*, *IDIV*, *MUL*
+and *IMUL* below 64 bits, and it turned out that we could also get it wrong
+for instructions naming more than two registers, like the BMI ones, and
+for *AH*. We now only ever lend out *RSI*, *RDI* or *RBP*. No instruction
+of this kind uses those implicitly, and none can name all three, so one is
+always free. Code that Stalker cached on disk with an earlier version is no
+longer used, as it may be affected. Thanks for the excellent report!
+
+Going through this code turned up a few more problems:
+
+- When Interceptor lends out a register, it saves it on the stack. An
+  instruction that also uses the stack pointer, like the
+  *CMP RSP, [RIP + x]* that some functions start with to check for stack
+  overflow, then saw the wrong value. A *POP* into such an operand got our
+  saved register instead of the program's value.
+- A 16-bit *PUSH* of such an operand left the stack pointer off by six
+  bytes. No compiler has a reason to emit one, but a program could, to
+  detect us or to crash when instrumented.
+- A far *JMP* or *CALL* through memory was mistaken for a near one, with
+  its offset and segment selector read as one address. Interceptor would
+  follow one to a bogus location, and Stalker would crash. Stalker now
+  lets the original instruction run, and the thread leaves Stalker there,
+  just like when it changes code segment by other means.
+
+## macOS
+
+On Apple Silicon we reported an x86_64 process running under Rosetta as an
+arm64 one. That made us assume 16 KB pages when reading its memory. As its
+mappings are only aligned to 4 KB, a read could span an unmapped hole and
+fail with "unable to read from process memory", as [@bogdan-petru][]
+reported. [@andrielc][] fixed this by asking the kernel whether the
+process is translated. Note that this is the first of two obstacles
+described in that report, and the other one is still there. Thanks!
+
+## Linux
+
+[gVisor][] rewrites each system call that it traps into a jump to its trap
+table. On x86_64, hooking a function that starts with one made Interceptor
+follow that jump, and then abort, as the table is sealed and cannot be made
+writable. [@andrewstucki][] taught Interceptor to recognize these jumps,
+and to hook the function where it is. Thanks!
+
+[@tntljc][] fixed two problems in how we keep track of modules. Both apply
+to libraries whose first segment starts at a nonzero virtual address:
+
+- If a program had replaced the pages holding such a library's *.dynamic*
+  section with anonymous memory, the next library to be loaded or unloaded
+  crashed us.
+- If a program mapped such a library's file right before its loaded image,
+  for example to inspect it, we took that mapping for the start of the
+  module. Anything observing modules then saw it being removed, and added
+  back at the wrong address.
+
+## QNX
+
+On arm64 we read the headers of each loaded module as if they were 32-bit
+ones. A module could then appear to have no segments, and be recorded as
+being one byte in size. Looking up a module by an address inside it found
+nothing, and Interceptor kept hooks for code that had been unloaded.
+[@tntljc][] fixed this too, and also in Stalker's on-disk cache, which had
+made the same assumption. Thanks!
+
+## Barebone
+
+Our arm64 *__clear_cache()* told the compiler that its barrier
+instructions don't touch memory, which left it free to move memory accesses
+across them. [@carlosqwqqwq][] spotted this and fixed it. It hasn't been
+seen to cause trouble, but nothing ruled it out. Thanks!
+
+Enjoy!
+
+### Changelog
+
+- x86-relocator: Never lend a register in use. Thanks [@doublelt][]!
+- x86-relocator: Fix RIP-relative use of the stack.
+- x86-relocator: Fix 16-bit RIP-relative PUSH.
+- x86-relocator: Fix far RIP-relative branches.
+- x86-reader: Don't take far jumps for near ones.
+- stalker: Run far branches natively on x86.
+- stalker: Bump the x86 code version, so code cached by earlier versions
+  is not reused.
+- interceptor: Hook gVisor-patched syscalls in place. Thanks
+  [@andrewstucki][]!
+- darwin: Report Rosetta processes as x86. Thanks [@andrielc][] and
+  [@bogdan-petru][]!
+- linux: Keep modules with an anonymous *.dynamic*. Thanks [@tntljc][]!
+- linux: Ignore mappings before a loaded image. Thanks [@tntljc][]!
+- qnx: Use native ELF headers for module ranges. Thanks [@tntljc][]!
+- barebone: Keep memory accesses before barriers in *__clear_cache()*.
+  Thanks [@carlosqwqqwq][]!
+- barebone: Keep reads after barriers in the kext.
+
+[gVisor]: https://gvisor.dev/
+[@doublelt]: https://github.com/doublelt
+[@andrewstucki]: https://github.com/andrewstucki
+[@tntljc]: https://github.com/tntljc
+[@andrielc]: https://github.com/andrielc
+[@bogdan-petru]: https://github.com/bogdan-petru
+[@carlosqwqqwq]: https://github.com/carlosqwqqwq
